@@ -254,6 +254,7 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
         val sessionSettings = GeckoSessionSettings.Builder()
             .userAgentMode(FeatureManager.getUserAgentMode())
             .usePrivateMode(false)
+            .suspendMediaWhenInactive(false)
             .build()
         val session = GeckoSession(sessionSettings)
         geckoSession = session

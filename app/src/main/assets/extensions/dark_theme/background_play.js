@@ -1,10 +1,10 @@
 // GeckoFlux Background Playback Enabler
 // Uses Gecko's official wrappedJSObject Xray bridge (matching Mozilla's video-bg-play pattern)
-// to prevent YouTube and YouTube Music from pausing when hidden.
+// to prevent YouTube and YouTube Music from pausing when hidden or when the screen is turned off.
 (function() {
   'use strict';
 
-  function applyVisibilityOverride(doc) {
+  function applyFocusAndVisibilityOverride(doc, win) {
     if (!doc) return;
     try {
       Object.defineProperties(doc, {
@@ -14,34 +14,52 @@
         'webkitVisibilityState': { value: 'visible', writable: false, configurable: true }
       });
     } catch (e) {}
+
+    try {
+      doc.hasFocus = function() { return true; };
+    } catch (e) {}
+
+    if (win && win.Document && win.Document.prototype) {
+      try {
+        Object.defineProperties(win.Document.prototype, {
+          'hidden': { value: false, writable: false, configurable: true },
+          'visibilityState': { value: 'visible', writable: false, configurable: true },
+          'webkitHidden': { value: false, writable: false, configurable: true },
+          'webkitVisibilityState': { value: 'visible', writable: false, configurable: true }
+        });
+        win.Document.prototype.hasFocus = function() { return true; };
+      } catch (e) {}
+    }
   }
 
-  // 1. Primary mechanism: Override document.wrappedJSObject (Gecko page-world DOM)
+  // 1. Primary mechanism: Override page-world and content-script DOM
   var targetDoc = (typeof document !== 'undefined' && document.wrappedJSObject) 
       ? document.wrappedJSObject 
       : document;
-  applyVisibilityOverride(targetDoc);
-
-  // Also apply to Document.prototype in page world if accessible
   var targetWin = (typeof window !== 'undefined' && window.wrappedJSObject)
       ? window.wrappedJSObject
       : window;
-  if (targetWin && targetWin.Document && targetWin.Document.prototype) {
-    applyVisibilityOverride(targetWin.Document.prototype);
-  }
 
-  // Also apply to content script document
+  applyFocusAndVisibilityOverride(targetDoc, targetWin);
   if (typeof document !== 'undefined') {
-    applyVisibilityOverride(document);
+    applyFocusAndVisibilityOverride(document, window);
   }
 
-  // 2. Intercept visibilitychange specifically on window in capture phase
-  // Matches Mozilla's video-bg-play: prevents YouTube's visibility pause handler
-  window.addEventListener(
-    'visibilitychange',
-    function(evt) { evt.stopImmediatePropagation(); },
-    true
-  );
+  // 2. Intercept visibilitychange and blur in capture phase
+  function blockEvent(evt) {
+    evt.stopImmediatePropagation();
+  }
+
+  window.addEventListener('visibilitychange', blockEvent, true);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', blockEvent, true);
+  }
+
+  window.addEventListener('blur', function(evt) {
+    if (evt.target === window || evt.target === document) {
+      evt.stopImmediatePropagation();
+    }
+  }, true);
 
   // 3. User activity ping: Prevents YouTube's idle timeout ("Are you still watching?")
   // Only runs when media playback is actively ongoing to prevent battery drain.
@@ -56,6 +74,19 @@
         which: 18
       });
       (targetDoc || document).dispatchEvent(event);
+    } catch (e) {}
+  }
+
+  function dismissConfirmDialog() {
+    try {
+      var doc = targetDoc || document;
+      var confirmBtn = doc.querySelector('ytmusic-you-there-renderer paper-button') ||
+                       doc.querySelector('ytmusic-you-there-renderer #confirm-button') ||
+                       doc.querySelector('yt-confirm-dialog-renderer #confirm-button') ||
+                       doc.querySelector('#confirm-button.yt-button-renderer');
+      if (confirmBtn && confirmBtn.offsetParent !== null) {
+        confirmBtn.click();
+      }
     } catch (e) {}
   }
 
@@ -85,6 +116,7 @@
     activityTimeout = window.setTimeout(function() {
       if (isAnyVideoPlaying()) {
         pressActivityKey();
+        dismissConfirmDialog();
         scheduleNextActivityPing();
       }
     }, delay);
@@ -101,10 +133,28 @@
     }
   }, true);
 
+  // 4. YouTube Music Queue Auto-Advance Watchdog
+  // When a track ends on music.youtube.com, ensure playback advances even if screen is off
   window.addEventListener('ended', function() {
     if (!isAnyVideoPlaying() && activityTimeout) {
       clearTimeout(activityTimeout);
       activityTimeout = null;
+    }
+
+    if (window.location.hostname.indexOf('music.youtube.com') !== -1) {
+      // Allow 1.5 seconds for YouTube Music's native queue to advance
+      window.setTimeout(function() {
+        if (!isAnyVideoPlaying()) {
+          var doc = targetDoc || document;
+          var nextBtn = doc.querySelector('.next-button') ||
+                        doc.querySelector('ytmusic-player-bar .next-button') ||
+                        doc.querySelector('tp-yt-paper-icon-button.next-button') ||
+                        doc.querySelector('#right-controls .next-button');
+          if (nextBtn && !nextBtn.disabled) {
+            nextBtn.click();
+          }
+        }
+      }, 1500);
     }
   }, true);
 })();

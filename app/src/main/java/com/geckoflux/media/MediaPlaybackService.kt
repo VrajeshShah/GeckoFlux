@@ -11,8 +11,11 @@ import android.content.pm.ServiceInfo
 import android.media.MediaMetadata
 import android.media.session.MediaSession as AndroidMediaSession
 import android.media.session.PlaybackState
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -39,6 +42,9 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
         const val ACTION_PAUSE = "com.geckoflux.media.PAUSE"
         const val ACTION_NEXT = "com.geckoflux.media.NEXT"
         const val ACTION_PREV = "com.geckoflux.media.PREV"
+
+        private const val LOCK_GRACE_PERIOD_MS = 45_000L
+        private const val IDLE_TEARDOWN_TIMEOUT_MS = 10 * 60 * 1000L
 
         fun start(context: Context) {
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
@@ -73,7 +79,15 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
 
     private var androidMediaSession: AndroidMediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var notificationManager: NotificationManager? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val releaseLocksRunnable = Runnable { releaseLocksNow() }
+    private val idleTeardownRunnable = Runnable {
+        Log.d(TAG, "Idle timeout reached without playback. Tearing down service.")
+        teardownAndStop()
+    }
 
     private var isPlaying: Boolean = false
     private var currentTitle: String = "Playing Media"
@@ -100,6 +114,7 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
             }
             ACTION_PLAY -> {
                 Log.d(TAG, "Notification Play action received")
+                acquireLocks()
                 GeckoMediaSessionManager.play()
             }
             ACTION_PAUSE -> {
@@ -108,10 +123,12 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
             }
             ACTION_NEXT -> {
                 Log.d(TAG, "Notification Next action received")
+                acquireLocks()
                 GeckoMediaSessionManager.nextTrack()
             }
             ACTION_PREV -> {
                 Log.d(TAG, "Notification Previous action received")
+                acquireLocks()
                 GeckoMediaSessionManager.previousTrack()
             }
         }
@@ -192,29 +209,60 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
         }
     }
 
-    // --- Dynamic WakeLock Management (Source of Truth) ---
+    // --- Dynamic WakeLock and WifiLock Management ---
 
     @Synchronized
-    private fun updateWakeLock(shouldHold: Boolean) {
-        if (shouldHold) {
-            if (wakeLock == null) {
-                val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-                wakeLock = powerManager.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "GeckoFlux:MediaPlaybackWakeLock"
-                ).apply {
-                    setReferenceCounted(false)
-                }
+    private fun acquireLocks() {
+        mainHandler.removeCallbacks(releaseLocksRunnable)
+
+        // 1. Partial WakeLock (keeps CPU running)
+        if (wakeLock == null) {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "GeckoFlux:MediaPlaybackWakeLock"
+            ).apply {
+                setReferenceCounted(false)
             }
-            if (wakeLock?.isHeld != true) {
-                Log.d(TAG, "Acquiring dynamic PARTIAL_WAKE_LOCK")
-                wakeLock?.acquire()
+        }
+        if (wakeLock?.isHeld != true) {
+            Log.d(TAG, "Acquiring dynamic PARTIAL_WAKE_LOCK")
+            wakeLock?.acquire()
+        }
+
+        // 2. WifiLock (prevents Wi-Fi power-save sleep when screen is off)
+        if (wifiLock == null) {
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lockType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
-        } else {
-            if (wakeLock?.isHeld == true) {
-                Log.d(TAG, "Releasing dynamic PARTIAL_WAKE_LOCK")
-                wakeLock?.release()
+            wifiLock = wifiManager?.createWifiLock(lockType, "GeckoFlux:MediaPlaybackWifiLock")?.apply {
+                setReferenceCounted(false)
             }
+        }
+        if (wifiLock?.isHeld != true) {
+            Log.d(TAG, "Acquiring dynamic WifiLock")
+            wifiLock?.acquire()
+        }
+    }
+
+    private fun scheduleReleaseLocks(delayMs: Long = LOCK_GRACE_PERIOD_MS) {
+        mainHandler.removeCallbacks(releaseLocksRunnable)
+        mainHandler.postDelayed(releaseLocksRunnable, delayMs)
+    }
+
+    @Synchronized
+    private fun releaseLocksNow() {
+        if (wakeLock?.isHeld == true) {
+            Log.d(TAG, "Releasing dynamic PARTIAL_WAKE_LOCK after grace period")
+            wakeLock?.release()
+        }
+        if (wifiLock?.isHeld == true) {
+            Log.d(TAG, "Releasing dynamic WifiLock after grace period")
+            wifiLock?.release()
         }
     }
 
@@ -224,7 +272,14 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
         this.isPlaying = playing
         Log.d(TAG, "onPlaybackStateChanged: isPlaying=$isPlaying")
 
-        updateWakeLock(isPlaying)
+        if (isPlaying) {
+            mainHandler.removeCallbacks(idleTeardownRunnable)
+            acquireLocks()
+        } else {
+            scheduleReleaseLocks(LOCK_GRACE_PERIOD_MS)
+            mainHandler.removeCallbacks(idleTeardownRunnable)
+            mainHandler.postDelayed(idleTeardownRunnable, IDLE_TEARDOWN_TIMEOUT_MS)
+        }
         updateAndroidPlaybackState()
         updateNotification()
     }
@@ -251,8 +306,13 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     }
 
     override fun onPlaybackStopped() {
-        Log.d(TAG, "onPlaybackStopped received. Tearing down service.")
-        teardownAndStop()
+        Log.d(TAG, "onPlaybackStopped received. Retaining service with grace period for track transition.")
+        this.isPlaying = false
+        scheduleReleaseLocks(LOCK_GRACE_PERIOD_MS)
+        mainHandler.removeCallbacks(idleTeardownRunnable)
+        mainHandler.postDelayed(idleTeardownRunnable, IDLE_TEARDOWN_TIMEOUT_MS)
+        updateAndroidPlaybackState()
+        updateNotification()
     }
 
     private fun updateAndroidPlaybackState() {
@@ -356,6 +416,14 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
             actionIndex++
         }
 
+        val deleteIntent = PendingIntent.getService(
+            this,
+            205,
+            Intent(this, MediaPlaybackService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        builder.setDeleteIntent(deleteIntent)
+
         // Apply AndroidX MediaStyle notification
         val mediaStyle = androidx.media.app.NotificationCompat.MediaStyle()
         androidMediaSession?.sessionToken?.let { token ->
@@ -371,7 +439,9 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
 
     private fun teardownAndStop() {
         Log.d(TAG, "Stopping foreground mode and releasing resources")
-        updateWakeLock(false)
+        mainHandler.removeCallbacks(releaseLocksRunnable)
+        mainHandler.removeCallbacks(idleTeardownRunnable)
+        releaseLocksNow()
         isPlaying = false
 
         stopForeground(STOP_FOREGROUND_REMOVE)
