@@ -138,7 +138,23 @@ class NavigationRouterTest {
         )
         assertEquals(
             RouteAction.LOAD_IN_SESSION,
+            NavigationRouter.resolve(AppType.TUBE, "about:blank#anchor")
+        )
+        assertEquals(
+            RouteAction.LOAD_IN_SESSION,
+            NavigationRouter.resolve(AppType.TUBE, "about:srcdoc")
+        )
+        assertEquals(
+            RouteAction.LOAD_IN_SESSION,
             NavigationRouter.resolve(AppType.MUSIC, "about:neterror")
+        )
+        assertEquals(
+            RouteAction.LOAD_IN_SESSION,
+            NavigationRouter.resolve(AppType.MUSIC, "about:neterror?e=connectionFailure&u=https%3A//music.youtube.com")
+        )
+        assertEquals(
+            RouteAction.OPEN_EXTERNAL_BROWSER,
+            NavigationRouter.resolve(AppType.TUBE, "about:config")
         )
     }
 

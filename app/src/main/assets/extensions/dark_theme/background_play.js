@@ -126,6 +126,10 @@
     scheduleNextActivityPing();
   }, true);
 
+  window.addEventListener('playing', function() {
+    scheduleNextActivityPing();
+  }, true);
+
   window.addEventListener('pause', function() {
     if (!isAnyVideoPlaying() && activityTimeout) {
       clearTimeout(activityTimeout);
@@ -150,7 +154,12 @@
                         doc.querySelector('ytmusic-player-bar .next-button') ||
                         doc.querySelector('tp-yt-paper-icon-button.next-button') ||
                         doc.querySelector('#right-controls .next-button');
-          if (nextBtn && !nextBtn.disabled) {
+          var isDisabled = nextBtn && (
+            nextBtn.disabled === true ||
+            nextBtn.hasAttribute('disabled') ||
+            nextBtn.getAttribute('aria-disabled') === 'true'
+          );
+          if (nextBtn && !isDisabled) {
             nextBtn.click();
           }
         }

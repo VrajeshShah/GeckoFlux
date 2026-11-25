@@ -36,7 +36,6 @@ android {
             manifestPlaceholders["appName"] = "GeckoFlux"
             manifestPlaceholders["tubeEnabled"] = "true"
             manifestPlaceholders["musicEnabled"] = "true"
-            buildConfigField("String", "TARGET_URL", "\"https://m.youtube.com\"")
         }
         create("youtube") {
             dimension = "app"
@@ -44,7 +43,6 @@ android {
             manifestPlaceholders["appName"] = "GeckoTube"
             manifestPlaceholders["tubeEnabled"] = "true"
             manifestPlaceholders["musicEnabled"] = "false"
-            buildConfigField("String", "TARGET_URL", "\"https://m.youtube.com\"")
         }
         create("music") {
             dimension = "app"
@@ -52,7 +50,6 @@ android {
             manifestPlaceholders["appName"] = "GeckoMusic"
             manifestPlaceholders["tubeEnabled"] = "false"
             manifestPlaceholders["musicEnabled"] = "true"
-            buildConfigField("String", "TARGET_URL", "\"https://music.youtube.com\"")
         }
     }
 

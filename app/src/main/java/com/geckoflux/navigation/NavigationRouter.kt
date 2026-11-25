@@ -69,10 +69,11 @@ object NavigationRouter {
 
         val trimmed = uriString.trim()
 
-        // Safe internal browser schemes stay in session (e.g., about:blank, about:neterror)
+        // Safe internal browser pages stay in session (e.g., about:blank, about:blank#..., about:srcdoc, about:neterror?e=...)
         val scheme = extractScheme(trimmed)
         if (scheme == "about") {
-            return if (trimmed == "about:blank" || trimmed == "about:neterror") {
+            val baseAbout = trimmed.substringBefore('?').substringBefore('#').lowercase()
+            return if (baseAbout == "about:blank" || baseAbout == "about:srcdoc" || baseAbout == "about:neterror") {
                 RouteAction.LOAD_IN_SESSION
             } else {
                 RouteAction.OPEN_EXTERNAL_BROWSER

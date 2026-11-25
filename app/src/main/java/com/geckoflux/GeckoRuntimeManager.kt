@@ -36,14 +36,19 @@ object GeckoRuntimeManager {
         ERROR
     }
 
+    @Volatile
     var currentState: SetupState = SetupState.IDLE
         private set
+    @Volatile
     var lastProgressPercent: Int = 0
         private set
+    @Volatile
     var lastBytesRead: Long = 0L
         private set
+    @Volatile
     var lastTotalBytes: Long = 0L
         private set
+    @Volatile
     var lastError: Throwable? = null
         private set
 
@@ -121,9 +126,9 @@ object GeckoRuntimeManager {
     private var isNetworkMonitoring = false
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
-    private fun registerNetworkCallback(context: Context) {
+    private fun registerNetworkCallback(appContext: Context) {
         if (isNetworkMonitoring) return
-        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
         val request = android.net.NetworkRequest.Builder()
             .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
@@ -132,7 +137,7 @@ object GeckoRuntimeManager {
                 if (currentState == SetupState.ERROR) {
                     Log.d(TAG, "Network connectivity restored. Retrying uBlock download in background...")
                     mainHandler.post {
-                        retry(context.applicationContext)
+                        retry(appContext)
                     }
                 }
             }
@@ -165,7 +170,7 @@ object GeckoRuntimeManager {
      * Ensures uBlock Origin is downloaded & installed once, and Dark Theme is injected.
      */
     fun ensureExtensions(context: Context, listener: UblockManager.InstallListener? = null) {
-        registerNetworkCallback(context)
+        val appContext = context.applicationContext
         listener?.let { registerListener(it) }
 
         if (currentState == SetupState.READY) {
@@ -180,7 +185,7 @@ object GeckoRuntimeManager {
             return
         }
 
-        val rt = getRuntime(context)
+        val rt = getRuntime(appContext)
         if (FeatureManager.isEnabled(Feature.DARK_THEME)) {
             DarkThemeManager.ensureInstalled(rt)
         }
@@ -191,20 +196,22 @@ object GeckoRuntimeManager {
             return
         }
 
+        registerNetworkCallback(appContext)
         currentState = SetupState.CHECKING
-        UblockManager.ensureInstalled(context, rt, internalUblockListener(context))
+        UblockManager.ensureInstalled(appContext, rt, internalUblockListener(appContext))
     }
 
     /**
      * Retries failed extension download/install.
      */
     fun retry(context: Context) {
+        val appContext = context.applicationContext
         currentState = SetupState.DOWNLOADING
-        val rt = getRuntime(context)
-        UblockManager.retry(context, rt, internalUblockListener(context))
+        val rt = getRuntime(appContext)
+        UblockManager.retry(appContext, rt, internalUblockListener(appContext))
     }
 
-    private fun internalUblockListener(context: Context): UblockManager.InstallListener {
+    private fun internalUblockListener(appContext: Context): UblockManager.InstallListener {
         return object : UblockManager.InstallListener {
             override fun onDownloadStarted() {
                 currentState = SetupState.DOWNLOADING
@@ -232,11 +239,7 @@ object GeckoRuntimeManager {
 
             override fun onReady() {
                 currentState = SetupState.READY
-                unregisterNetworkCallback(context)
-                val rt = getRuntime(context)
-                if (FeatureManager.isEnabled(Feature.DARK_THEME)) {
-                    DarkThemeManager.ensureInstalled(rt)
-                }
+                unregisterNetworkCallback(appContext)
                 notifyReady()
             }
 

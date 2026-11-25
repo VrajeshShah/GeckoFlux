@@ -155,6 +155,8 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         if (action == ACTION_STOP) {
+            Log.d(TAG, "Notification Stop action received")
+            GeckoMediaSessionManager.stop()
             teardownAndStop()
             return START_NOT_STICKY
         }
@@ -254,8 +256,9 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
         androidMediaSession = AndroidMediaSession(this, "GeckoFluxMediaSession").apply {
             setCallback(object : AndroidMediaSession.Callback() {
                 override fun onPlay() {
-                    Log.d(TAG, "AndroidMediaSession onPlay callback")
-                    GeckoMediaSessionManager.play()
+                    dispatchMediaControlAction("AndroidMediaSession onPlay") {
+                        GeckoMediaSessionManager.play()
+                    }
                 }
 
                 override fun onPause() {
@@ -264,13 +267,15 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
                 }
 
                 override fun onSkipToNext() {
-                    Log.d(TAG, "AndroidMediaSession onSkipToNext callback")
-                    GeckoMediaSessionManager.nextTrack()
+                    dispatchMediaControlAction("AndroidMediaSession onSkipToNext") {
+                        GeckoMediaSessionManager.nextTrack()
+                    }
                 }
 
                 override fun onSkipToPrevious() {
-                    Log.d(TAG, "AndroidMediaSession onSkipToPrevious callback")
-                    GeckoMediaSessionManager.previousTrack()
+                    dispatchMediaControlAction("AndroidMediaSession onSkipToPrevious") {
+                        GeckoMediaSessionManager.previousTrack()
+                    }
                 }
 
                 override fun onStop() {

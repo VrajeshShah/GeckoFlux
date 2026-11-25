@@ -59,6 +59,8 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
 
     private var pendingFilePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
     private var pendingFileResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? = null
+    private val activePromptDialogs = mutableSetOf<androidx.appcompat.app.AlertDialog>()
+    private val pendingDialogResults = mutableListOf<Pair<GeckoResult<GeckoSession.PromptDelegate.PromptResponse>, GeckoSession.PromptDelegate.PromptResponse>>()
 
     private val filePickerLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
@@ -69,18 +71,23 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
         pendingFileResult = null
 
         if (prompt != null && geckoResult != null) {
-            val data = result.data
-            if (result.resultCode == RESULT_OK && data != null) {
-                val clipData = data.clipData
-                if (clipData != null && clipData.itemCount > 0) {
-                    val uris = Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
-                    geckoResult.complete(prompt.confirm(this, uris))
-                } else if (data.data != null) {
-                    geckoResult.complete(prompt.confirm(this, data.data!!))
+            try {
+                val data = result.data
+                if (result.resultCode == RESULT_OK && data != null) {
+                    val clipData = data.clipData
+                    if (clipData != null && clipData.itemCount > 0) {
+                        val uris = Array(clipData.itemCount) { i -> clipData.getItemAt(i).uri }
+                        geckoResult.complete(prompt.confirm(this, uris))
+                    } else if (data.data != null) {
+                        geckoResult.complete(prompt.confirm(this, data.data!!))
+                    } else {
+                        geckoResult.complete(prompt.dismiss())
+                    }
                 } else {
                     geckoResult.complete(prompt.dismiss())
                 }
-            } else {
+            } catch (e: Exception) {
+                Log.w("BaseGeckoActivity", "Failed to confirm file picker result", e)
                 geckoResult.complete(prompt.dismiss())
             }
         }
@@ -88,17 +95,18 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
 
     private val ublockListener = object : UblockManager.InstallListener {
         override fun onDownloadStarted() {
+            if (pageLoaded) return
             binding.setupOverlay.visibility = View.VISIBLE
-            binding.setupErrorSection.visibility = View.GONE
             binding.setupProgressBar.visibility = View.VISIBLE
             binding.setupProgressBar.isIndeterminate = false
             binding.setupProgressBar.progress = 0
             binding.setupStatusText.setText(R.string.setup_ublock_downloading)
             binding.setupProgressDetail.visibility = View.VISIBLE
-            binding.setupProgressDetail.text = "0%"
+            binding.setupProgressDetail.text = getString(R.string.zero_percent)
         }
 
         override fun onDownloadProgress(percent: Int, bytesRead: Long, totalBytes: Long) {
+            if (pageLoaded) return
             binding.setupOverlay.visibility = View.VISIBLE
             if (percent >= 0) {
                 binding.setupProgressBar.isIndeterminate = false
@@ -124,6 +132,7 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
         }
 
         override fun onInstalling() {
+            if (pageLoaded) return
             binding.setupStatusText.setText(R.string.setup_ublock_installing)
             binding.setupProgressBar.isIndeterminate = true
             binding.setupProgressDetail.visibility = View.GONE
@@ -135,7 +144,7 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
         }
 
         override fun onError(error: Throwable) {
-            // Non-blocking offline fallback: dismiss overlay, proceed to load target URL and retry later
+            // Non-blocking offline fallback: dismiss overlay, proceed to load target URL and retry silently later
             binding.setupOverlay.visibility = View.GONE
             loadTargetUrl()
         }
@@ -192,6 +201,16 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
         pendingFileResult?.complete(pendingFilePrompt?.dismiss())
         pendingFileResult = null
         pendingFilePrompt = null
+        activePromptDialogs.toList().forEach { dialog ->
+            try {
+                if (dialog.isShowing) dialog.dismiss()
+            } catch (_: Exception) {}
+        }
+        activePromptDialogs.clear()
+        pendingDialogResults.toList().forEach { (result, dismissResponse) ->
+            result.complete(dismissResponse)
+        }
+        pendingDialogResults.clear()
         geckoSession?.let {
             GeckoMediaSessionManager.detachFromSession(it)
             it.close()
@@ -244,18 +263,6 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
     private fun setupOverlayActions() {
         val appName = getString(R.string.app_name)
         binding.setupTitleText.text = getString(R.string.setup_title, appName)
-
-        binding.btnRetry.setOnClickListener {
-            binding.setupProgressBar.visibility = View.VISIBLE
-            binding.setupProgressDetail.visibility = View.VISIBLE
-            binding.setupErrorSection.visibility = View.GONE
-            GeckoRuntimeManager.retry(this)
-        }
-
-        binding.btnContinue.setOnClickListener {
-            binding.setupOverlay.visibility = View.GONE
-            loadTargetUrl()
-        }
     }
 
     private fun initGeckoView(savedInstanceState: Bundle?) {
@@ -309,7 +316,11 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
                         GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
                     RouteAction.OPEN_EXTERNAL_BROWSER -> {
-                        openExternalBrowser(request.uri)
+                        if (request.target != GeckoSession.NavigationDelegate.TARGET_WINDOW_NONE &&
+                            (request.hasUserGesture || request.isDirectNavigation || request.isRedirect)
+                        ) {
+                            openExternalBrowser(request.uri)
+                        }
                         GeckoResult.fromValue(AllowOrDeny.DENY)
                     }
                 }
@@ -363,26 +374,19 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
                 session: GeckoSession,
                 prompt: GeckoSession.PromptDelegate.AlertPrompt
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                val dismissResponse = prompt.dismiss()
                 if (isFinishing || isDestroyed) {
-                    return GeckoResult.fromValue(prompt.dismiss())
+                    return GeckoResult.fromValue(dismissResponse)
                 }
                 val geckoResult = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
-                try {
-                    androidx.appcompat.app.AlertDialog.Builder(this@BaseGeckoActivity)
-                        .setTitle(prompt.title ?: getString(R.string.app_name))
-                        .setMessage(prompt.message)
-                        .setPositiveButton(android.R.string.ok) { dialog, _ ->
-                            dialog.dismiss()
-                            geckoResult.complete(prompt.dismiss())
-                        }
-                        .setOnCancelListener {
-                            geckoResult.complete(prompt.dismiss())
-                        }
-                        .show()
-                } catch (e: Exception) {
-                    Log.w("BaseGeckoActivity", "Failed to show alert prompt dialog", e)
-                    geckoResult.complete(prompt.dismiss())
-                }
+                val builder = androidx.appcompat.app.AlertDialog.Builder(this@BaseGeckoActivity)
+                    .setTitle(prompt.title ?: getString(R.string.app_name))
+                    .setMessage(prompt.message)
+                    .setPositiveButton(android.R.string.ok) { dialog, _ ->
+                        dialog.dismiss()
+                        geckoResult.complete(dismissResponse)
+                    }
+                showTrackedPromptDialog(builder, geckoResult, dismissResponse)
                 return geckoResult
             }
 
@@ -390,30 +394,23 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
                 session: GeckoSession,
                 prompt: GeckoSession.PromptDelegate.ButtonPrompt
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                val dismissResponse = prompt.dismiss()
                 if (isFinishing || isDestroyed) {
-                    return GeckoResult.fromValue(prompt.dismiss())
+                    return GeckoResult.fromValue(dismissResponse)
                 }
                 val geckoResult = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
-                try {
-                    androidx.appcompat.app.AlertDialog.Builder(this@BaseGeckoActivity)
-                        .setTitle(prompt.title ?: getString(R.string.app_name))
-                        .setMessage(prompt.message)
-                        .setPositiveButton(android.R.string.ok) { dialog, _ ->
-                            dialog.dismiss()
-                            geckoResult.complete(prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.POSITIVE))
-                        }
-                        .setNegativeButton(android.R.string.cancel) { dialog, _ ->
-                            dialog.dismiss()
-                            geckoResult.complete(prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.NEGATIVE))
-                        }
-                        .setOnCancelListener {
-                            geckoResult.complete(prompt.dismiss())
-                        }
-                        .show()
-                } catch (e: Exception) {
-                    Log.w("BaseGeckoActivity", "Failed to show button prompt dialog", e)
-                    geckoResult.complete(prompt.dismiss())
-                }
+                val builder = androidx.appcompat.app.AlertDialog.Builder(this@BaseGeckoActivity)
+                    .setTitle(prompt.title ?: getString(R.string.app_name))
+                    .setMessage(prompt.message)
+                    .setPositiveButton(android.R.string.ok) { dialog, _ ->
+                        dialog.dismiss()
+                        geckoResult.complete(prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.POSITIVE))
+                    }
+                    .setNegativeButton(android.R.string.cancel) { dialog, _ ->
+                        dialog.dismiss()
+                        geckoResult.complete(prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.NEGATIVE))
+                    }
+                showTrackedPromptDialog(builder, geckoResult, dismissResponse)
                 return geckoResult
             }
 
@@ -421,8 +418,9 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
                 session: GeckoSession,
                 prompt: GeckoSession.PromptDelegate.TextPrompt
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                val dismissResponse = prompt.dismiss()
                 if (isFinishing || isDestroyed) {
-                    return GeckoResult.fromValue(prompt.dismiss())
+                    return GeckoResult.fromValue(dismissResponse)
                 }
                 val geckoResult = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
                 val input = android.widget.EditText(this@BaseGeckoActivity).apply {
@@ -433,27 +431,19 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
                     setPadding(padding, 0, padding, 0)
                     addView(input)
                 }
-                try {
-                    androidx.appcompat.app.AlertDialog.Builder(this@BaseGeckoActivity)
-                        .setTitle(prompt.title ?: getString(R.string.app_name))
-                        .setMessage(prompt.message)
-                        .setView(container)
-                        .setPositiveButton(android.R.string.ok) { dialog, _ ->
-                            dialog.dismiss()
-                            geckoResult.complete(prompt.confirm(input.text.toString()))
-                        }
-                        .setNegativeButton(android.R.string.cancel) { dialog, _ ->
-                            dialog.dismiss()
-                            geckoResult.complete(prompt.dismiss())
-                        }
-                        .setOnCancelListener {
-                            geckoResult.complete(prompt.dismiss())
-                        }
-                        .show()
-                } catch (e: Exception) {
-                    Log.w("BaseGeckoActivity", "Failed to show text prompt dialog", e)
-                    geckoResult.complete(prompt.dismiss())
-                }
+                val builder = androidx.appcompat.app.AlertDialog.Builder(this@BaseGeckoActivity)
+                    .setTitle(prompt.title ?: getString(R.string.app_name))
+                    .setMessage(prompt.message)
+                    .setView(container)
+                    .setPositiveButton(android.R.string.ok) { dialog, _ ->
+                        dialog.dismiss()
+                        geckoResult.complete(prompt.confirm(input.text.toString()))
+                    }
+                    .setNegativeButton(android.R.string.cancel) { dialog, _ ->
+                        dialog.dismiss()
+                        geckoResult.complete(dismissResponse)
+                    }
+                showTrackedPromptDialog(builder, geckoResult, dismissResponse)
                 return geckoResult
             }
 
@@ -461,6 +451,7 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
                 session: GeckoSession,
                 prompt: GeckoSession.PromptDelegate.FilePrompt
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+                pendingFileResult?.complete(pendingFilePrompt?.dismiss())
                 pendingFilePrompt = prompt
                 val geckoResult = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
                 pendingFileResult = geckoResult
@@ -476,13 +467,18 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
                     } else {
                         type = "*/*"
                     }
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    putExtra(
+                        Intent.EXTRA_ALLOW_MULTIPLE,
+                        prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE
+                    )
                 }
 
                 try {
                     filePickerLauncher.launch(Intent.createChooser(intent, "Select File"))
                 } catch (e: Exception) {
                     Log.e("BaseGeckoActivity", "Failed to launch file picker", e)
+                    pendingFilePrompt = null
+                    pendingFileResult = null
                     geckoResult.complete(prompt.dismiss())
                 }
                 return geckoResult
@@ -506,12 +502,43 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
         }
     }
 
+    private fun showTrackedPromptDialog(
+        builder: androidx.appcompat.app.AlertDialog.Builder,
+        geckoResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>,
+        dismissResponse: GeckoSession.PromptDelegate.PromptResponse
+    ) {
+        val entry = geckoResult to dismissResponse
+        pendingDialogResults.add(entry)
+        try {
+            var shownDialog: androidx.appcompat.app.AlertDialog? = null
+            builder.setOnCancelListener {
+                geckoResult.complete(dismissResponse)
+            }
+            builder.setOnDismissListener {
+                shownDialog?.let { activePromptDialogs.remove(it) }
+                pendingDialogResults.remove(entry)
+            }
+            val dialog = builder.create()
+            shownDialog = dialog
+            activePromptDialogs.add(dialog)
+            dialog.show()
+        } catch (e: Exception) {
+            Log.w("BaseGeckoActivity", "Failed to show prompt dialog", e)
+            pendingDialogResults.remove(entry)
+            geckoResult.complete(dismissResponse)
+        }
+    }
+
     private fun startAppFlow() {
         if (FeatureManager.isEnabled(Feature.UBLOCK_ORIGIN)) {
             val state = GeckoRuntimeManager.currentState
+            if (state == GeckoRuntimeManager.SetupState.ERROR) {
+                binding.setupOverlay.visibility = View.GONE
+                loadTargetUrl()
+                return
+            }
             if (state != GeckoRuntimeManager.SetupState.READY) {
                 binding.setupOverlay.visibility = View.VISIBLE
-                binding.setupErrorSection.visibility = View.GONE
                 binding.setupProgressBar.visibility = View.VISIBLE
                 binding.setupProgressBar.isIndeterminate = true
                 binding.setupStatusText.setText(R.string.setup_checking)
@@ -609,6 +636,11 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
                         resources.displayMetrics
                     )
                     if (deltaY > minSwipePx && Math.abs(deltaY) > Math.abs(deltaX) * 1.5 && duration < 500) {
+                        val cancelEvent = MotionEvent.obtain(ev).apply {
+                            action = MotionEvent.ACTION_CANCEL
+                        }
+                        super.dispatchTouchEvent(cancelEvent)
+                        cancelEvent.recycle()
                         geckoSession?.exitFullScreen()
                         return true
                     }
@@ -619,27 +651,19 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
     }
 
     protected open fun navigateToTube(uri: String) {
-        val intent = Intent(this, TubeActivity::class.java).apply {
-            data = Uri.parse(uri)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        if (isActivityResolvable(intent)) {
-            startActivity(intent)
-        } else {
-            val companionIntent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
-                setPackage("com.geckoflux.tube")
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            }
-            if (isActivityResolvable(companionIntent)) {
-                startActivity(companionIntent)
-            } else {
-                openExternalBrowser(uri)
-            }
-        }
+        navigateToApp(uri, TubeActivity::class.java, "com.geckoflux.tube")
     }
 
     protected open fun navigateToMusic(uri: String) {
-        val intent = Intent(this, MusicActivity::class.java).apply {
+        navigateToApp(uri, MusicActivity::class.java, "com.geckoflux.music")
+    }
+
+    private fun navigateToApp(
+        uri: String,
+        targetActivity: Class<out BaseGeckoActivity>,
+        companionPackage: String
+    ) {
+        val intent = Intent(this, targetActivity).apply {
             data = Uri.parse(uri)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -647,7 +671,7 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
             startActivity(intent)
         } else {
             val companionIntent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
-                setPackage("com.geckoflux.music")
+                setPackage(companionPackage)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
             }
             if (isActivityResolvable(companionIntent)) {

@@ -18,8 +18,9 @@ build/
 **/build/
 intermediates/
 
-# Gradle files
+# Gradle & Kotlin compiler files
 .gradle/
+.kotlin/
 buildOutputCleanup/
 
 # Ensure gradle wrapper JAR is preserved

@@ -18,5 +18,6 @@ class FeatureManagerTest {
         val features = Feature.values()
         assertTrue(features.contains(Feature.UBLOCK_ORIGIN))
         assertTrue(features.contains(Feature.DARK_THEME))
+        assertTrue(features.contains(Feature.SWIPE_DOWN_EXIT_FULLSCREEN))
     }
 }

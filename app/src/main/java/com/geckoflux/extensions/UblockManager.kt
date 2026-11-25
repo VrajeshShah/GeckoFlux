@@ -160,18 +160,16 @@ object UblockManager {
     }
 
     private fun checkBackgroundUpdate(runtime: GeckoRuntime, extension: WebExtension) {
-        executor.execute {
-            try {
-                mainHandler.post {
-                    runtime.webExtensionController.update(extension).accept({ updated ->
-                        Log.d(TAG, "uBlock Origin background update check complete: ${updated?.id}")
-                    }, { error ->
-                        Log.d(TAG, "uBlock Origin background update skipped: ${error?.message}")
-                    })
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Error initiating background update", e)
+        try {
+            mainHandler.post {
+                runtime.webExtensionController.update(extension).accept({ updated ->
+                    Log.d(TAG, "uBlock Origin background update check complete: ${updated?.id}")
+                }, { error ->
+                    Log.d(TAG, "uBlock Origin background update skipped: ${error?.message}")
+                })
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error initiating background update", e)
         }
     }
 

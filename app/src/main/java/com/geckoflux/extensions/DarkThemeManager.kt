@@ -45,11 +45,10 @@ object DarkThemeManager {
             runtime.webExtensionController.uninstall(legacy)
         }
 
-        // 2. Install or update enhancer extension
+        // 2. Install built-in enhancer extension if missing (resource://android/ assets have no remote update_url)
         val existing = list?.find { it.id == EXTENSION_ID }
         if (existing != null) {
-            Log.d(TAG, "Updating built-in enhancer extension...")
-            runtime.webExtensionController.update(existing)
+            Log.d(TAG, "Built-in enhancer extension already installed: ${existing.id}")
         } else {
             Log.d(TAG, "Installing built-in enhancer extension...")
             runtime.webExtensionController.installBuiltIn(EXTENSION_URI).accept(
