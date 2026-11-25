@@ -52,6 +52,8 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
     private var canGoBack: Boolean = false
     private var pageLoaded: Boolean = false
     private var isFullScreen: Boolean = false
+    private var isActivityStarted: Boolean = false
+    private var pendingReloadOnResume: Boolean = false
     private var lastInsets: Insets = Insets.NONE
     private var isImeVisible: Boolean = false
 
@@ -169,10 +171,16 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        isActivityStarted = true
         GeckoRuntimeManager.registerListener(ublockListener)
+        if (pendingReloadOnResume) {
+            pendingReloadOnResume = false
+            geckoSession?.reload()
+        }
     }
 
     override fun onStop() {
+        isActivityStarted = false
         GeckoRuntimeManager.unregisterListener(ublockListener)
         super.onStop()
         if (isFullScreen) {
@@ -184,8 +192,10 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
         pendingFileResult?.complete(pendingFilePrompt?.dismiss())
         pendingFileResult = null
         pendingFilePrompt = null
-        geckoSession?.let { GeckoMediaSessionManager.detachFromSession(it) }
-        geckoSession?.close()
+        geckoSession?.let {
+            GeckoMediaSessionManager.detachFromSession(it)
+            it.close()
+        }
         super.onDestroy()
     }
 
@@ -312,13 +322,23 @@ abstract class BaseGeckoActivity : AppCompatActivity() {
             }
 
             override fun onCrash(session: GeckoSession) {
-                Log.w("BaseGeckoActivity", "GeckoSession content process crashed, recovering...")
-                session.reload()
+                Log.w("BaseGeckoActivity", "GeckoSession content process crashed (started=$isActivityStarted)")
+                GeckoMediaSessionManager.notifySessionProcessEnded(session)
+                if (isActivityStarted) {
+                    session.reload()
+                } else {
+                    pendingReloadOnResume = true
+                }
             }
 
             override fun onKill(session: GeckoSession) {
-                Log.w("BaseGeckoActivity", "GeckoSession content process killed, recovering...")
-                session.reload()
+                Log.w("BaseGeckoActivity", "GeckoSession content process killed (started=$isActivityStarted)")
+                GeckoMediaSessionManager.notifySessionProcessEnded(session)
+                if (isActivityStarted) {
+                    session.reload()
+                } else {
+                    pendingReloadOnResume = true
+                }
             }
         }
 

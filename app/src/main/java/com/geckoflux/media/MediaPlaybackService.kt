@@ -5,9 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession as AndroidMediaSession
 import android.media.session.PlaybackState
@@ -19,6 +22,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.geckoflux.MusicActivity
 import com.geckoflux.R
 import com.geckoflux.TubeActivity
@@ -45,8 +49,17 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
 
         private const val LOCK_GRACE_PERIOD_MS = 45_000L
         private const val IDLE_TEARDOWN_TIMEOUT_MS = 10 * 60 * 1000L
+        private const val WAKELOCK_TIMEOUT_MS = 15 * 60 * 1000L
+        private const val WAKELOCK_RENEWAL_INTERVAL_MS = 10 * 60 * 1000L
+
+        @Volatile
+        var isServiceActive: Boolean = false
+            private set
 
         fun start(context: Context) {
+            if (isServiceActive) {
+                return
+            }
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
                 action = ACTION_START
             }
@@ -66,6 +79,9 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
         }
 
         fun stop(context: Context) {
+            if (!isServiceActive) {
+                return
+            }
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
                 action = ACTION_STOP
             }
@@ -81,12 +97,32 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var notificationManager: NotificationManager? = null
+    private var isForegroundStarted: Boolean = false
+    private var isNoisyReceiverRegistered: Boolean = false
+    private var isTornDown: Boolean = false
+    private var isResourcesReleased: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val releaseLocksRunnable = Runnable { releaseLocksNow() }
+    private val renewWakeLockRunnable = object : Runnable {
+        override fun run() {
+            if (isPlaying && isServiceActive && !isTornDown) {
+                acquireLocks()
+            }
+        }
+    }
     private val idleTeardownRunnable = Runnable {
         Log.d(TAG, "Idle timeout reached without playback. Tearing down service.")
         teardownAndStop()
+    }
+
+    private val noisyAudioReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && isPlaying) {
+                Log.d(TAG, "Audio becoming noisy (headset/Bluetooth disconnected). Pausing playback.")
+                GeckoMediaSessionManager.pause()
+            }
+        }
     }
 
     private var isPlaying: Boolean = false
@@ -97,42 +133,70 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     override fun onCreate() {
         super.onCreate()
         Log.d(TAG, "MediaPlaybackService onCreate")
-        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        createNotificationChannel()
-        setupAndroidMediaSession()
+        initializeServiceState()
         startForegroundWithNotification()
+    }
+
+    private fun initializeServiceState() {
+        isServiceActive = true
+        isTornDown = false
+        isResourcesReleased = false
+        if (notificationManager == null) {
+            notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        }
+        createNotificationChannel()
+        if (androidMediaSession == null) {
+            setupAndroidMediaSession()
+        }
+        registerNoisyReceiver()
         GeckoMediaSessionManager.setServiceCallback(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action
+        if (action == ACTION_STOP) {
+            teardownAndStop()
+            return START_NOT_STICKY
+        }
+
+        if (isTornDown || !isServiceActive) {
+            Log.d(TAG, "Re-initializing MediaPlaybackService after prior teardown")
+            initializeServiceState()
+        }
+        if (!isForegroundStarted) {
+            startForegroundWithNotification()
+        }
+
+        when (action) {
             ACTION_START -> {
-                startForegroundWithNotification()
-            }
-            ACTION_STOP -> {
-                teardownAndStop()
+                mainHandler.removeCallbacks(idleTeardownRunnable)
             }
             ACTION_PLAY -> {
-                Log.d(TAG, "Notification Play action received")
-                acquireLocks()
-                GeckoMediaSessionManager.play()
+                dispatchMediaControlAction("Play") { GeckoMediaSessionManager.play() }
             }
             ACTION_PAUSE -> {
                 Log.d(TAG, "Notification Pause action received")
                 GeckoMediaSessionManager.pause()
             }
             ACTION_NEXT -> {
-                Log.d(TAG, "Notification Next action received")
-                acquireLocks()
-                GeckoMediaSessionManager.nextTrack()
+                dispatchMediaControlAction("Next") { GeckoMediaSessionManager.nextTrack() }
             }
             ACTION_PREV -> {
-                Log.d(TAG, "Notification Previous action received")
-                acquireLocks()
-                GeckoMediaSessionManager.previousTrack()
+                dispatchMediaControlAction("Previous") { GeckoMediaSessionManager.previousTrack() }
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun dispatchMediaControlAction(label: String, dispatch: () -> Unit) {
+        Log.d(TAG, "Notification $label action received")
+        mainHandler.removeCallbacks(idleTeardownRunnable)
+        mainHandler.postDelayed(idleTeardownRunnable, IDLE_TEARDOWN_TIMEOUT_MS)
+        if (GeckoMediaSessionManager.hasActiveMediaSession()) {
+            acquireLocks()
+            scheduleReleaseLocks(LOCK_GRACE_PERIOD_MS)
+            dispatch()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -144,9 +208,34 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     }
 
     override fun onDestroy() {
-        GeckoMediaSessionManager.setServiceCallback(null)
-        teardownAndStop()
+        releaseResources()
         super.onDestroy()
+    }
+
+    private fun registerNoisyReceiver() {
+        if (isNoisyReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                noisyAudioReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isNoisyReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register ACTION_AUDIO_BECOMING_NOISY receiver", e)
+        }
+    }
+
+    private fun unregisterNoisyReceiver() {
+        if (!isNoisyReceiverRegistered) return
+        try {
+            unregisterReceiver(noisyAudioReceiver)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to unregister ACTION_AUDIO_BECOMING_NOISY receiver", e)
+        } finally {
+            isNoisyReceiverRegistered = false
+        }
     }
 
     private fun createNotificationChannel() {
@@ -207,6 +296,7 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        isForegroundStarted = true
     }
 
     // --- Dynamic WakeLock and WifiLock Management ---
@@ -214,8 +304,9 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     @Synchronized
     private fun acquireLocks() {
         mainHandler.removeCallbacks(releaseLocksRunnable)
+        mainHandler.removeCallbacks(renewWakeLockRunnable)
 
-        // 1. Partial WakeLock (keeps CPU running)
+        // 1. Partial WakeLock with safety timeout (renewed while playing, auto-expires if orphaned)
         if (wakeLock == null) {
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = powerManager.newWakeLock(
@@ -225,37 +316,40 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
                 setReferenceCounted(false)
             }
         }
-        if (wakeLock?.isHeld != true) {
-            Log.d(TAG, "Acquiring dynamic PARTIAL_WAKE_LOCK")
-            wakeLock?.acquire()
+        Log.d(TAG, "Acquiring/renewing dynamic PARTIAL_WAKE_LOCK with safety timeout")
+        wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
+        if (isPlaying) {
+            mainHandler.postDelayed(renewWakeLockRunnable, WAKELOCK_RENEWAL_INTERVAL_MS)
         }
 
-        // 2. WifiLock (prevents Wi-Fi power-save sleep when screen is off)
-        if (wifiLock == null) {
-            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val lockType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
+        // 2. Legacy WifiLock (only needed below API 29; WIFI_MODE_FULL_HIGH_PERF was deprecated in API 29)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (wifiLock == null) {
+                val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                 @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                wifiLock = wifiManager?.createWifiLock(
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                    "GeckoFlux:MediaPlaybackWifiLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                }
             }
-            wifiLock = wifiManager?.createWifiLock(lockType, "GeckoFlux:MediaPlaybackWifiLock")?.apply {
-                setReferenceCounted(false)
+            if (wifiLock?.isHeld != true) {
+                Log.d(TAG, "Acquiring legacy WifiLock")
+                wifiLock?.acquire()
             }
-        }
-        if (wifiLock?.isHeld != true) {
-            Log.d(TAG, "Acquiring dynamic WifiLock")
-            wifiLock?.acquire()
         }
     }
 
     private fun scheduleReleaseLocks(delayMs: Long = LOCK_GRACE_PERIOD_MS) {
+        mainHandler.removeCallbacks(renewWakeLockRunnable)
         mainHandler.removeCallbacks(releaseLocksRunnable)
         mainHandler.postDelayed(releaseLocksRunnable, delayMs)
     }
 
     @Synchronized
     private fun releaseLocksNow() {
+        mainHandler.removeCallbacks(renewWakeLockRunnable)
         if (wakeLock?.isHeld == true) {
             Log.d(TAG, "Releasing dynamic PARTIAL_WAKE_LOCK after grace period")
             wakeLock?.release()
@@ -267,6 +361,10 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     }
 
     // --- GeckoMediaSessionManager.Callback Implementation ---
+
+    override fun onSessionActivated() {
+        mainHandler.removeCallbacks(idleTeardownRunnable)
+    }
 
     override fun onPlaybackStateChanged(playing: Boolean) {
         this.isPlaying = playing
@@ -437,19 +535,35 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
         return builder.build()
     }
 
-    private fun teardownAndStop() {
-        Log.d(TAG, "Stopping foreground mode and releasing resources")
+    private fun releaseResources() {
+        if (isResourcesReleased) return
+        isResourcesReleased = true
+
         mainHandler.removeCallbacks(releaseLocksRunnable)
         mainHandler.removeCallbacks(idleTeardownRunnable)
+        mainHandler.removeCallbacks(renewWakeLockRunnable)
+        unregisterNoisyReceiver()
         releaseLocksNow()
         isPlaying = false
-
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        currentTitle = "Playing Media"
+        currentArtist = "GeckoFlux"
+        currentFeatures = 0L
+        isServiceActive = false
+        isForegroundStarted = false
 
         androidMediaSession?.isActive = false
         androidMediaSession?.release()
         androidMediaSession = null
 
+        GeckoMediaSessionManager.onServiceStopped()
+    }
+
+    private fun teardownAndStop() {
+        if (isTornDown) return
+        isTornDown = true
+        Log.d(TAG, "Stopping foreground mode and releasing resources")
+        releaseResources()
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 }

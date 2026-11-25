@@ -10,6 +10,7 @@ import com.geckoflux.features.Feature
 import com.geckoflux.features.FeatureManager
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -19,6 +20,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 object GeckoRuntimeManager {
 
     private const val TAG = "GeckoRuntimeManager"
+    internal const val CUBEB_PLAYBACK_LATENCY_MS = 100
+    private const val RUNTIME_CONFIG_FILE = "geckoview-runtime-config.yaml"
 
     private var runtime: GeckoRuntime? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -44,6 +47,24 @@ object GeckoRuntimeManager {
     var lastError: Throwable? = null
         private set
 
+    internal fun buildAudioConfigYaml(latencyMs: Int = CUBEB_PLAYBACK_LATENCY_MS): String {
+        return "prefs:\n  media.cubeb_latency_playback_ms: $latencyMs\n"
+    }
+
+    private fun ensureAudioConfigFile(appContext: Context): File? {
+        return try {
+            val configFile = File(appContext.filesDir, RUNTIME_CONFIG_FILE)
+            val yaml = buildAudioConfigYaml()
+            if (!configFile.exists() || configFile.readText() != yaml) {
+                configFile.writeText(yaml)
+            }
+            configFile
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to write GeckoView audio config file", e)
+            null
+        }
+    }
+
     /**
      * Obtains the shared GeckoRuntime instance, creating it if needed.
      */
@@ -51,10 +72,13 @@ object GeckoRuntimeManager {
     fun getRuntime(context: Context): GeckoRuntime {
         if (runtime == null) {
             Log.d(TAG, "Creating shared GeckoRuntime instance...")
-            val runtimeSettings = GeckoRuntimeSettings.Builder()
+            val appContext = context.applicationContext
+            val builder = GeckoRuntimeSettings.Builder()
                 .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
-                .build()
-            runtime = GeckoRuntime.create(context.applicationContext, runtimeSettings)
+            ensureAudioConfigFile(appContext)?.let { configFile ->
+                builder.configFilePath(configFile.absolutePath)
+            }
+            runtime = GeckoRuntime.create(appContext, builder.build())
         }
         return runtime!!
     }

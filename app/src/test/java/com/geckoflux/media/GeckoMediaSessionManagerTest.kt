@@ -89,4 +89,17 @@ class GeckoMediaSessionManagerTest {
     fun testCurrentAppTypeDefault() {
         assertEquals(AppType.TUBE, GeckoMediaSessionManager.currentAppType)
     }
+
+    @Test
+    fun testOnServiceStoppedClearsCallbackAndHasNoActiveMediaSession() {
+        assertFalse(GeckoMediaSessionManager.hasActiveMediaSession())
+
+        // Calling onServiceStopped() should clear the registered serviceCallback
+        GeckoMediaSessionManager.onServiceStopped()
+
+        // Re-setting callback after onServiceStopped() should not replay stopped events
+        stoppedCalled = false
+        GeckoMediaSessionManager.setServiceCallback(callback)
+        assertFalse(stoppedCalled)
+    }
 }

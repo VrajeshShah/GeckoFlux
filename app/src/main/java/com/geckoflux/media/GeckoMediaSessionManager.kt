@@ -47,6 +47,7 @@ object GeckoMediaSessionManager {
         fun onMetadataChanged(title: String?, artist: String?, album: String?)
         fun onFeaturesChanged(features: Long)
         fun onPlaybackStopped()
+        fun onSessionActivated() {}
     }
 
     fun setServiceCallback(callback: Callback?) {
@@ -62,6 +63,59 @@ object GeckoMediaSessionManager {
             if (currentFeatures != 0L) {
                 callback.onFeaturesChanged(currentFeatures)
             }
+        }
+    }
+
+    /**
+     * Called when MediaPlaybackService tears down or stops in the background,
+     * reverting non-playing sessions back to default process priority.
+     */
+    fun onServiceStopped() {
+        serviceCallback = null
+        attachedSessions.values.forEach { state ->
+            if (!state.isPlaying) {
+                updateSessionPriority(state.session, false)
+            }
+        }
+    }
+
+    /**
+     * Notifies the manager when a GeckoSession's underlying content process crashes or is killed,
+     * ensuring foreground locks are released instead of staying stuck in playing state.
+     */
+    fun notifySessionProcessEnded(session: GeckoSession) {
+        attachedSessions[session]?.let { state ->
+            state.isPlaying = false
+            state.mediaSession = null
+        }
+        updateSessionPriority(session, false)
+        if (activeSession == session) {
+            activeMediaSession = null
+            isPlaying = false
+            serviceCallback?.onPlaybackStopped()
+        }
+    }
+
+    fun hasActiveMediaSession(): Boolean = activeMediaSession != null
+
+    private fun updateSessionPriority(session: GeckoSession, highPriority: Boolean) {
+        try {
+            val hint = if (highPriority) {
+                GeckoSession.PRIORITY_HIGH
+            } else {
+                GeckoSession.PRIORITY_DEFAULT
+            }
+            session.setPriorityHint(hint)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to update GeckoSession priority hint", e)
+        }
+    }
+
+    private fun ensureServiceStarted(appContext: Context) {
+        if (serviceCallback == null && !MediaPlaybackService.isServiceActive) {
+            MediaPlaybackService.start(appContext)
+        } else {
+            serviceCallback?.onSessionActivated()
         }
     }
 
@@ -83,12 +137,14 @@ object GeckoMediaSessionManager {
                 Log.d(TAG, "MediaSession onActivated for $appType")
                 state.mediaSession = mediaSession
                 makeActive(state)
-                MediaPlaybackService.start(appContext)
+                updateSessionPriority(session, true)
+                ensureServiceStarted(appContext)
             }
 
             override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) {
                 Log.d(TAG, "MediaSession onDeactivated for $appType")
                 state.isPlaying = false
+                updateSessionPriority(session, false)
                 if (activeSession == session) {
                     isPlaying = false
                     serviceCallback?.onPlaybackStopped()
@@ -126,7 +182,8 @@ object GeckoMediaSessionManager {
                 state.mediaSession = mediaSession
                 state.isPlaying = true
                 makeActive(state)
-                MediaPlaybackService.start(appContext)
+                updateSessionPriority(session, true)
+                ensureServiceStarted(appContext)
                 serviceCallback?.onPlaybackStateChanged(true)
             }
 
@@ -143,6 +200,7 @@ object GeckoMediaSessionManager {
             override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
                 Log.d(TAG, "MediaSession onStop for $appType")
                 state.isPlaying = false
+                updateSessionPriority(session, false)
                 if (activeSession == session) {
                     isPlaying = false
                     serviceCallback?.onPlaybackStopped()
@@ -163,6 +221,7 @@ object GeckoMediaSessionManager {
     }
 
     fun detachFromSession(session: GeckoSession) {
+        updateSessionPriority(session, false)
         session.mediaSessionDelegate = null
         attachedSessions.remove(session)
 
