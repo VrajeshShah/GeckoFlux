@@ -36,6 +36,12 @@
             android:foregroundServiceType="mediaPlayback"
             android:exported="false" />
 
+        <!-- Isolated GeckoView Crash Handler Service -->
+        <service
+            android:name=".diagnostics.GeckoCrashHandlerService"
+            android:process=":crashhandler"
+            android:exported="false" />
+
         <!-- GeckoTube Activity -->
         <activity
             android:name=".TubeActivity"

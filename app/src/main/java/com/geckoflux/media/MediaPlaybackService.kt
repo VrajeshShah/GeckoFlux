@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
 import com.geckoflux.MusicActivity
 import com.geckoflux.R
 import com.geckoflux.TubeActivity
+import com.geckoflux.diagnostics.DiagnosticsManager
 import com.geckoflux.navigation.AppType
 import org.mozilla.geckoview.MediaSession as GeckoMediaSession
 
@@ -133,6 +134,8 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     override fun onCreate() {
         super.onCreate()
         Log.d(TAG, "MediaPlaybackService onCreate")
+        DiagnosticsManager.install(this)
+        DiagnosticsManager.log(TAG, "onCreate")
         initializeServiceState()
         startForegroundWithNotification()
     }
@@ -206,10 +209,12 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         Log.d(TAG, "Task removed from recents. Tearing down service.")
+        DiagnosticsManager.log(TAG, "onTaskRemoved")
         teardownAndStop()
     }
 
     override fun onDestroy() {
+        DiagnosticsManager.log(TAG, "onDestroy (isTornDown=$isTornDown)")
         releaseResources()
         super.onDestroy()
     }
@@ -374,6 +379,7 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
     override fun onPlaybackStateChanged(playing: Boolean) {
         this.isPlaying = playing
         Log.d(TAG, "onPlaybackStateChanged: isPlaying=$isPlaying")
+        DiagnosticsManager.log(TAG, "onPlaybackStateChanged: isPlaying=$isPlaying")
 
         if (isPlaying) {
             mainHandler.removeCallbacks(idleTeardownRunnable)
@@ -567,6 +573,7 @@ class MediaPlaybackService : Service(), GeckoMediaSessionManager.Callback {
         if (isTornDown) return
         isTornDown = true
         Log.d(TAG, "Stopping foreground mode and releasing resources")
+        DiagnosticsManager.log(TAG, "teardownAndStop")
         releaseResources()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

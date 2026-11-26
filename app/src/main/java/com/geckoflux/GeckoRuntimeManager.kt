@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.geckoflux.diagnostics.DiagnosticsManager
 import com.geckoflux.extensions.DarkThemeManager
 import com.geckoflux.extensions.UblockManager
 import com.geckoflux.features.Feature
@@ -20,7 +21,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 object GeckoRuntimeManager {
 
     private const val TAG = "GeckoRuntimeManager"
-    internal const val CUBEB_PLAYBACK_LATENCY_MS = 100
+    internal const val CUBEB_PLAYBACK_LATENCY_MS = 200
+    internal const val CUBEB_SANDBOX_ENABLED = false
     private const val RUNTIME_CONFIG_FILE = "geckoview-runtime-config.yaml"
 
     private var runtime: GeckoRuntime? = null
@@ -52,8 +54,11 @@ object GeckoRuntimeManager {
     var lastError: Throwable? = null
         private set
 
-    internal fun buildAudioConfigYaml(latencyMs: Int = CUBEB_PLAYBACK_LATENCY_MS): String {
-        return "prefs:\n  media.cubeb_latency_playback_ms: $latencyMs\n"
+    internal fun buildAudioConfigYaml(
+        latencyMs: Int = CUBEB_PLAYBACK_LATENCY_MS,
+        sandboxEnabled: Boolean = CUBEB_SANDBOX_ENABLED
+    ): String {
+        return "prefs:\n  media.cubeb.sandbox: $sandboxEnabled\n  media.cubeb_latency_playback_ms: $latencyMs\n"
     }
 
     private fun ensureAudioConfigFile(appContext: Context): File? {
@@ -80,9 +85,11 @@ object GeckoRuntimeManager {
             val appContext = context.applicationContext
             val builder = GeckoRuntimeSettings.Builder()
                 .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
+                .crashHandler(com.geckoflux.diagnostics.GeckoCrashHandlerService::class.java)
             ensureAudioConfigFile(appContext)?.let { configFile ->
                 builder.configFilePath(configFile.absolutePath)
             }
+            DiagnosticsManager.log(TAG, "Creating GeckoRuntime (cubeb.sandbox=$CUBEB_SANDBOX_ENABLED, latencyMs=$CUBEB_PLAYBACK_LATENCY_MS)")
             runtime = GeckoRuntime.create(appContext, builder.build())
         }
         return runtime!!
